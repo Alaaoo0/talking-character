@@ -23,43 +23,26 @@ state = {
     "char_ts": 0,
 }
 
-# قاموس نطق الكلمات الأجنبية والترندات عشان ما تنطق غلط
 SLANG_MAP = {
-    "لايكات": "likes",
-    "لايك": "like",
-    "شير": "share",
-    "فولو": "follow",
-    "كومنت": "comment",
-    "كومنتات": "comments",
-    "تيك توك": "TikTok",
-    "تيكتوك": "TikTok",
-    "لايف": "live",
-    "ريلز": "Reels",
-    "اكسبلور": "explore",
-    "سبسكرايب": "subscribe",
-    "اونلاين": "online",
-    "جيف": "GIF",
-    "ميم": "meme",
-    "ترند": "trend",
-    "باسورد": "password",
-    "بوكس": "box",
+    "لايكات": "likes", "لايك": "like", "شير": "share", "فولو": "follow",
+    "كومنت": "comment", "كومنتات": "comments", "تيك توك": "TikTok",
+    "تيكتوك": "TikTok", "لايف": "live", "ريلز": "Reels", "اكسبلور": "explore",
+    "سبسكرايب": "subscribe", "اونلاين": "online", "جيف": "GIF", "ميم": "meme",
+    "ترند": "trend", "باسورد": "password", "بوكس": "box",
 }
 
 def normalize_text_for_tts(text: str) -> str:
-    # شيل الإيموجي والرموز الغريبة اللي بتخرب النطق
     text = re.sub(r"[\U00010000-\U0010ffff]", "", text)
     text = re.sub(r"[^\w\s\u0600-\u06FF،.!?]", " ", text)
     for ar, en in SLANG_MAP.items():
         text = re.sub(rf"\b{re.escape(ar)}\b", en, text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    return re.sub(r"\s+", " ", text).strip()
 
 async def synthesize_tts(text: str, voice: str, out_path: Path):
     clean = normalize_text_for_tts(text)
     if not clean:
         raise ValueError("النص فاضي بعد التنظيف")
 
-    # 1) ElevenLabs إذا موجود مفتاح
     if ELEVENLABS_API_KEY:
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
         headers = {"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json"}
@@ -75,7 +58,6 @@ async def synthesize_tts(text: str, voice: str, out_path: Path):
                 out_path.write_bytes(await resp.read())
         return
 
-    # 2) OpenAI TTS إذا موجود مفتاح (بشري جداً)
     if OPENAI_API_KEY:
         url = "https://api.openai.com/v1/audio/speech"
         headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
@@ -97,13 +79,7 @@ async def synthesize_tts(text: str, voice: str, out_path: Path):
                 out_path.write_bytes(await resp.read())
         return
 
-    # 3) الافتراضي المجاني: Edge TTS مع ضبط النبرة والسرعة
-    communicate = edge_tts.Communicate(
-        clean,
-        voice,
-        rate="+10%",
-        pitch="+3Hz",
-    )
+    communicate = edge_tts.Communicate(clean, voice, rate="+10%", pitch="+3Hz")
     await communicate.save(str(out_path))
 
 HTML_DISPLAY = """<!DOCTYPE html>
@@ -148,7 +124,7 @@ HTML_DISPLAY = """<!DOCTYPE html>
     display: flex; align-items: center; justify-content: center;
     transition: transform 0.08s;
   }
-  #avatarWrap img, #avatarWrap video {
+  #customCanvas, #customVid {
     width: 100%; height: 100%; object-fit: cover; display: none;
   }
   #svgChar { width: 100%; height: 100%; display: block; }
@@ -170,7 +146,7 @@ HTML_DISPLAY = """<!DOCTYPE html>
 <div id="glow"></div>
 <div id="stage">
   <div id="avatarWrap">
-    <img id="customImg" alt="character" />
+    <canvas id="customCanvas" width="480" height="480"></canvas>
     <video id="customVid" autoplay loop muted playsinline></video>
     <svg id="svgChar" viewBox="0 0 320 320">
       <defs>
@@ -200,17 +176,247 @@ HTML_DISPLAY = """<!DOCTYPE html>
 <div id="subtitle">جاهزة تسمع كلامك...</div>
 <audio id="player"></audio>
 
-<script>
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const W = 480, H = 480;
 let audioCtx, analyser, dataArray, currentTs = 0, currentCharTs = 0, speaking = false;
+let faceLandmarker = null;
+let visionReady = false;
+
 const player = document.getElementById('player');
-const mouth = document.getElementById('mouth');
+const mouthSvg = document.getElementById('mouth');
 const head = document.getElementById('headGroup');
 const wrap = document.getElementById('avatarWrap');
 const glow = document.getElementById('glow');
 const subtitle = document.getElementById('subtitle');
-const customImg = document.getElementById('customImg');
+const customCanvas = document.getElementById('customCanvas');
 const customVid = document.getElementById('customVid');
 const svgChar = document.getElementById('svgChar');
+const ctx = customCanvas.getContext('2d');
+
+// أوف سكرين للصورة الأصلية بعد الرسم بـ cover
+const baseCanvas = document.createElement('canvas');
+baseCanvas.width = W;
+baseCanvas.height = H;
+const bctx = baseCanvas.getContext('2d');
+
+let charImage = null;
+let faceData = null;
+let fallbackMode = false;
+let skinColor = "#f0c8a8";
+let blinkTimer = 0;
+let nextBlinkAt = 2500;
+let blinkValue = 0;
+
+async function initVision() {
+  if (visionReady) return;
+  try {
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+    );
+    faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        delegate: "GPU"
+      },
+      runningMode: "IMAGE",
+      numFaces: 1
+    });
+    visionReady = true;
+    console.log("✅ FaceLandmarker ready");
+  } catch (e) {
+    console.warn("⚠️ FaceLandmarker فشل، هنستخدم fallback:", e);
+  }
+}
+
+function mapPoint(lmPt) {
+  if (!charImage) return { x: W / 2, y: H / 2 };
+  const iw = charImage.naturalWidth, ih = charImage.naturalHeight;
+  const scale = Math.max(W / iw, H / ih);
+  const dw = iw * scale, dh = ih * scale;
+  const ox = (W - dw) / 2, oy = (H - dh) / 2;
+  return { x: ox + lmPt.x * dw, y: oy + lmPt.y * dh };
+}
+
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function prepareImage(url) {
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.onload = async () => {
+    charImage = img;
+    bctx.clearRect(0, 0, W, H);
+    const iw = img.naturalWidth, ih = img.naturalHeight;
+    const scale = Math.max(W / iw, H / ih);
+    const dw = iw * scale, dh = ih * scale;
+    const ox = (W - dw) / 2, oy = (H - dh) / 2;
+    bctx.drawImage(img, ox, oy, dw, dh);
+
+    // عيّنة لون البشرة من الخد الأيسر تقريباً
+    try {
+      const sample = bctx.getImageData(W * 0.35, H * 0.55, 1, 1).data;
+      skinColor = `rgb(${sample[0]},${sample[1]},${sample[2]})`;
+    } catch(e) {}
+
+    await initVision();
+    faceData = null;
+    fallbackMode = false;
+
+    if (faceLandmarker) {
+      try {
+        const res = faceLandmarker.detect(img);
+        if (res && res.faceLandmarks && res.faceLandmarks.length > 0) {
+          const lm = res.faceLandmarks[0];
+          const upperLip = mapPoint(lm[13]);
+          const lowerLip = mapPoint(lm[14]);
+          const leftCorner = mapPoint(lm[61]);
+          const rightCorner = mapPoint(lm[291]);
+
+          const lEyeOuter = mapPoint(lm[33]);
+          const lEyeInner = mapPoint(lm[133]);
+          const lEyeTop = mapPoint(lm[159]);
+          const lEyeBot = mapPoint(lm[145]);
+
+          const rEyeInner = mapPoint(lm[362]);
+          const rEyeOuter = mapPoint(lm[263]);
+          const rEyeTop = mapPoint(lm[386]);
+          const rEyeBot = mapPoint(lm[374]);
+
+          const mouthW = dist(leftCorner, rightCorner);
+
+          faceData = {
+            mouthCx: (upperLip.x + lowerLip.x) / 2,
+            mouthTopY: upperLip.y,
+            mouthBotY: lowerLip.y,
+            mouthW: Math.max(30, mouthW),
+            lEye: {
+              x: (lEyeOuter.x + lEyeInner.x + lEyeTop.x + lEyeBot.x) / 4,
+              y: (lEyeOuter.y + lEyeInner.y + lEyeTop.y + lEyeBot.y) / 4,
+              w: dist(lEyeOuter, lEyeInner) * 1.15,
+              h: Math.max(8, dist(lEyeTop, lEyeBot))
+            },
+            rEye: {
+              x: (rEyeOuter.x + rEyeInner.x + rEyeTop.x + rEyeBot.x) / 4,
+              y: (rEyeOuter.y + rEyeInner.y + rEyeTop.y + rEyeBot.y) / 4,
+              w: dist(rEyeOuter, rEyeInner) * 1.15,
+              h: Math.max(8, dist(rEyeTop, rEyeBot))
+            }
+          };
+          console.log("🎯 تم اكتشاف الوجه بنجاح!", faceData);
+        }
+      } catch(e) {
+        console.warn("فشل اكتشاف الوجه:", e);
+      }
+    }
+
+    if (!faceData) {
+      fallbackMode = true;
+      faceData = {
+        mouthCx: W * 0.5,
+        mouthTopY: H * 0.64,
+        mouthBotY: H * 0.67,
+        mouthW: W * 0.24,
+        lEye: { x: W * 0.38, y: H * 0.42, w: W * 0.13, h: H * 0.055 },
+        rEye: { x: W * 0.62, y: H * 0.42, w: W * 0.13, h: H * 0.055 }
+      };
+      console.log("⚠️ Fallback mode شغال (ما اكتشف وجه)");
+    }
+
+    svgChar.style.display = 'none';
+    customVid.style.display = 'none';
+    customCanvas.style.display = 'block';
+    drawFace(0);
+  };
+  img.src = url;
+}
+
+function drawFace(level) {
+  if (!charImage) return;
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(baseCanvas, 0, 0);
+
+  const fd = faceData;
+  if (!fd) return;
+
+  const delta = level * fd.mouthW * 0.42;
+
+  // 1) تشويه الفك السفلي (نزول الشفة السفلى والذقن مع الصوت)
+  if (delta > 0.4) {
+    const warpStartY = Math.max(0, Math.floor(fd.mouthBotY - 1));
+    const warpEndY = Math.min(H, Math.floor(fd.mouthBotY + fd.mouthW * 1.6));
+    const stripH = 2;
+    const totalH = Math.max(1, warpEndY - warpStartY);
+
+    for (let y = warpStartY; y < warpEndY; y += stripH) {
+      const t0 = (y - warpStartY) / totalH;
+      const t1 = Math.min(1, (y + stripH - warpStartY) / totalH);
+      const e0 = t0 * t0 * (3 - 2 * t0);
+      const e1 = t1 * t1 * (3 - 2 * t1);
+      const shift0 = delta * e0;
+      const shift1 = delta * e1;
+      const sh = Math.min(stripH, H - y);
+      ctx.drawImage(
+        baseCanvas,
+        0, y, W, sh,
+        0, y + shift0, W, sh + (shift1 - shift0)
+      );
+    }
+  }
+
+  // 2) تجويف الفم الداخلي بين الشفتين
+  const mouthGapH = Math.max(1.5, (fd.mouthBotY - fd.mouthTopY) + delta);
+  const mcx = fd.mouthCx;
+  const mcy = fd.mouthTopY + mouthGapH / 2;
+  const mw = fd.mouthW * 0.72;
+
+  if (delta > 0.6 || mouthGapH > 4) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(mcx, mcy, mw / 2, mouthGapH / 2, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#240508";
+    ctx.fill();
+
+    // لسان صغير بأسفل الفم
+    if (mouthGapH > 6) {
+      ctx.beginPath();
+      ctx.ellipse(mcx, fd.mouthTopY + mouthGapH * 0.78, mw * 0.26, Math.max(2, mouthGapH * 0.22), 0, 0, Math.PI * 2);
+      ctx.fillStyle = "#9f1239";
+      ctx.fill();
+    }
+
+    // حدود شفايف ناعمة
+    ctx.strokeStyle = "rgba(136, 19, 55, 0.75)";
+    ctx.lineWidth = Math.max(2, fd.mouthW * 0.025);
+    ctx.beginPath();
+    ctx.ellipse(mcx, mcy, mw / 2, mouthGapH / 2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 3) رمشة العيون
+  if (blinkValue > 0.05) {
+    for (const eye of [fd.lEye, fd.rEye]) {
+      ctx.save();
+      const rx = eye.w * 0.52;
+      const ry = eye.h * 0.45 * blinkValue + 1.5;
+      ctx.beginPath();
+      ctx.ellipse(eye.x, eye.y, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fillStyle = skinColor;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(eye.x - rx * 0.8, eye.y);
+      ctx.quadraticCurveTo(eye.x, eye.y + ry * 0.6, eye.x + rx * 0.8, eye.y);
+      ctx.strokeStyle = "#2a1515";
+      ctx.lineWidth = Math.max(2, eye.h * 0.14);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+}
 
 function startShow() {
   document.getElementById('gate').style.display = 'none';
@@ -224,6 +430,7 @@ function startShow() {
     dataArray = new Uint8Array(analyser.frequencyBinCount);
   }
   audioCtx.resume();
+  initVision();
   poll();
   requestAnimationFrame(animate);
 }
@@ -231,22 +438,26 @@ function startShow() {
 function applyCharacter(d) {
   if (d.char_type === 'video' && d.char_ts) {
     svgChar.style.display = 'none';
-    customImg.style.display = 'none';
+    customCanvas.style.display = 'none';
     customVid.style.display = 'block';
     customVid.src = '/character?ts=' + d.char_ts;
   } else if (d.char_type === 'image' && d.char_ts) {
-    svgChar.style.display = 'none';
-    customVid.style.display = 'none';
-    customImg.style.display = 'block';
-    customImg.src = '/character?ts=' + d.char_ts;
+    prepareImage('/character?ts=' + d.char_ts);
   } else {
-    customImg.style.display = 'none';
+    customCanvas.style.display = 'none';
     customVid.style.display = 'none';
     svgChar.style.display = 'block';
+    charImage = null;
+    faceData = null;
   }
 }
 
-function animate() {
+let lastFrame = performance.now();
+function animate(now) {
+  const dt = now - lastFrame;
+  lastFrame = now;
+
+  let level = 0;
   if (speaking && analyser) {
     analyser.getByteTimeDomainData(dataArray);
     let sum = 0;
@@ -255,19 +466,49 @@ function animate() {
       sum += v * v;
     }
     const rms = Math.sqrt(sum / dataArray.length);
-    const level = Math.min(1, rms * 5);
-    mouth.setAttribute('ry', 5 + level * 28);
-    mouth.setAttribute('rx', 16 + level * 10);
-    head.style.transform = `translateY(${-level * 8}px) rotate(${(level-0.3)*6}deg)`;
-    wrap.style.transform = `scale(${1 + level * 0.07})`;
+    level = Math.min(1, rms * 5.2);
+  }
+
+  // حركة الرمش
+  blinkTimer += dt;
+  if (blinkTimer > nextBlinkAt) {
+    blinkValue = 1;
+    if (blinkTimer > nextBlinkAt + 130) {
+      blinkValue = 0;
+      blinkTimer = 0;
+      nextBlinkAt = 2200 + Math.random() * 3000;
+    }
+  } else {
+    blinkValue *= 0.8;
+  }
+
+  // حركة SVG الافتراضي
+  if (svgChar.style.display !== 'none') {
+    if (speaking && analyser) {
+      mouthSvg.setAttribute('ry', 5 + level * 28);
+      mouthSvg.setAttribute('rx', 16 + level * 10);
+      head.style.transform = `translateY(${-level * 8}px) rotate(${(level-0.3)*6}deg)`;
+    } else {
+      mouthSvg.setAttribute('ry', 6);
+      mouthSvg.setAttribute('rx', 18);
+      head.style.transform = 'translateY(0) rotate(0deg)';
+    }
+  }
+
+  // حركة الصورة على الكانفاس
+  if (customCanvas.style.display !== 'none' && charImage) {
+    drawFace(level);
+  }
+
+  // اهتزاز ونبض الحاوية والهالة مع الصوت
+  if (speaking) {
+    wrap.style.transform = `scale(${1 + level * 0.07}) translateY(${-level * 6}px) rotate(${(level-0.3)*3}deg)`;
     glow.style.transform = `scale(${0.85 + level * 0.5})`;
   } else {
-    mouth.setAttribute('ry', 6);
-    mouth.setAttribute('rx', 18);
-    head.style.transform = 'translateY(0) rotate(0deg)';
-    wrap.style.transform = 'scale(1)';
+    wrap.style.transform = 'scale(1) translateY(0) rotate(0deg)';
     glow.style.transform = 'scale(0.8)';
   }
+
   requestAnimationFrame(animate);
 }
 
@@ -288,7 +529,7 @@ async function poll() {
       player.play().catch(()=>{});
     }
   } catch(e) {}
-  setTimeout(poll, 500);
+  setTimeout(poll, 450);
 }
 </script>
 </body>

@@ -7,13 +7,16 @@ import edge_tts
 
 PORT = int(os.getenv("PORT", "10000"))
 AUDIO_FILE = Path("latest.mp3")
-VOICE = "ar-EG-SalmaNeural"
+CHAR_FILE = Path("character_media")  # بدون امتداد عشان نخزن النوع
+VOICE = "ar-LB-LaylaNeural"
 
 state = {
     "ts": 0,
     "text": "",
     "voice": VOICE,
     "character_url": "",
+    "char_type": "svg",  # svg | image | video
+    "char_ts": 0,
 }
 
 HTML_DISPLAY = """<!DOCTYPE html>
@@ -48,8 +51,10 @@ HTML_DISPLAY = """<!DOCTYPE html>
     position: absolute; inset: -30px; border-radius: 50%;
     background: radial-gradient(circle, #ec489955 0%, transparent 70%);
     transform: scale(0.8); transition: transform 0.08s;
+    z-index: 0;
   }
   #avatarWrap {
+    position: relative; z-index: 1;
     width: 320px; height: 320px; border-radius: 50%;
     overflow: hidden; border: 4px solid #ec4899;
     box-shadow: 0 0 50px #ec489966; background: #150e20;
@@ -59,8 +64,8 @@ HTML_DISPLAY = """<!DOCTYPE html>
   #avatarWrap img, #avatarWrap video {
     width: 100%; height: 100%; object-fit: cover; display: none;
   }
-  #svgChar { width: 100%; height: 100%; }
-  #mouth { transition: ry 0.05s, transform 0.05s; transform-origin: 160px 210px; }
+  #svgChar { width: 100%; height: 100%; display: block; }
+  #mouth { transition: ry 0.05s, transform 0.05s; transform-origin: 160px 175px; }
   #subtitle {
     margin-top: 24px; font-size: 28px; font-weight: bold;
     color: #f9a8d4; text-align: center; max-width: 85vw;
@@ -88,26 +93,17 @@ HTML_DISPLAY = """<!DOCTYPE html>
         </radialGradient>
       </defs>
       <circle cx="160" cy="160" r="160" fill="url(#bg)"/>
-      <!-- جسم -->
       <path d="M60 320 Q160 230 260 320" fill="#ec4899"/>
-      <!-- رقبة -->
       <rect x="145" y="195" width="30" height="40" rx="12" fill="#fbcfe8"/>
-      <!-- رأس -->
       <g id="headGroup">
         <ellipse cx="160" cy="135" rx="76" ry="86" fill="#fce7f3"/>
-        <!-- شعر -->
         <path d="M82 125 Q85 30 160 35 Q235 30 238 125 Q220 65 160 62 Q100 65 82 125Z" fill="#4c1d95"/>
-        <!-- عيون -->
-        <g id="eyes">
-          <ellipse cx="130" cy="132" rx="13" ry="16" fill="#1e1b4b"/>
-          <circle cx="134" cy="127" r="4.5" fill="#fff"/>
-          <ellipse cx="190" cy="132" rx="13" ry="16" fill="#1e1b4b"/>
-          <circle cx="194" cy="127" r="4.5" fill="#fff"/>
-        </g>
-        <!-- خدود -->
+        <ellipse cx="130" cy="132" rx="13" ry="16" fill="#1e1b4b"/>
+        <circle cx="134" cy="127" r="4.5" fill="#fff"/>
+        <ellipse cx="190" cy="132" rx="13" ry="16" fill="#1e1b4b"/>
+        <circle cx="194" cy="127" r="4.5" fill="#fff"/>
         <circle cx="108" cy="158" r="12" fill="#f472b6" opacity="0.45"/>
         <circle cx="212" cy="158" r="12" fill="#f472b6" opacity="0.45"/>
-        <!-- فم متحرك -->
         <ellipse id="mouth" cx="160" cy="175" rx="18" ry="6" fill="#be123c"/>
       </g>
     </svg>
@@ -118,7 +114,7 @@ HTML_DISPLAY = """<!DOCTYPE html>
 <audio id="player"></audio>
 
 <script>
-let audioCtx, analyser, dataArray, currentTs = 0, speaking = false;
+let audioCtx, analyser, dataArray, currentTs = 0, currentCharTs = 0, speaking = false;
 const player = document.getElementById('player');
 const mouth = document.getElementById('mouth');
 const head = document.getElementById('headGroup');
@@ -143,6 +139,24 @@ function startShow() {
   audioCtx.resume();
   poll();
   requestAnimationFrame(animate);
+}
+
+function applyCharacter(d) {
+  if (d.char_type === 'video' && d.char_ts) {
+    svgChar.style.display = 'none';
+    customImg.style.display = 'none';
+    customVid.style.display = 'block';
+    customVid.src = '/character?ts=' + d.char_ts;
+  } else if (d.char_type === 'image' && d.char_ts) {
+    svgChar.style.display = 'none';
+    customVid.style.display = 'none';
+    customImg.style.display = 'block';
+    customImg.src = '/character?ts=' + d.char_ts;
+  } else {
+    customImg.style.display = 'none';
+    customVid.style.display = 'none';
+    svgChar.style.display = 'block';
+  }
 }
 
 function animate() {
@@ -174,16 +188,9 @@ async function poll() {
   try {
     const res = await fetch('/status?t=' + Date.now());
     const d = await res.json();
-    if (d.character_url) {
-      if (d.character_url.match(/\.(mp4|webm)$/i)) {
-        svgChar.style.display = 'none'; customImg.style.display = 'none';
-        customVid.style.display = 'block';
-        if (customVid.src !== d.character_url) customVid.src = d.character_url;
-      } else {
-        svgChar.style.display = 'none'; customVid.style.display = 'none';
-        customImg.style.display = 'block';
-        if (customImg.src !== d.character_url) customImg.src = d.character_url;
-      }
+    if (d.char_ts !== currentCharTs) {
+      currentCharTs = d.char_ts;
+      applyCharacter(d);
     }
     if (d.ts > currentTs && d.ts > 0) {
       currentTs = d.ts;
@@ -194,7 +201,7 @@ async function poll() {
       player.play().catch(()=>{});
     }
   } catch(e) {}
-  setTimeout(poll, 600);
+  setTimeout(poll, 500);
 }
 </script>
 </body>
@@ -207,24 +214,13 @@ HTML_REMOTE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ريموت الشخصية</title>
 <style>
-  body {
-    margin: 0; padding: 24px; background: #0f0b17; color: #fff;
-    font-family: system-ui, sans-serif; text-align: center;
-  }
+  body { margin: 0; padding: 24px; background: #0f0b17; color: #fff; font-family: system-ui, sans-serif; text-align: center; }
   h1 { font-size: 24px; color: #f472b6; }
-  textarea {
-    width: 92%; height: 110px; border-radius: 14px; padding: 14px;
-    font-size: 20px; border: 2px solid #ec4899; background: #1a1226; color: #fff;
-  }
-  select, input[type=text] {
-    width: 92%; padding: 12px; margin-top: 10px; border-radius: 12px;
-    font-size: 16px; background: #1a1226; color: #fff; border: 1px solid #444;
-  }
-  button {
-    width: 92%; padding: 16px; margin-top: 14px; font-size: 22px; font-weight: bold;
-    border: none; border-radius: 14px; background: #e11d48; color: #fff; cursor: pointer;
-  }
-  button:active { transform: scale(0.98); }
+  textarea { width: 92%; height: 100px; border-radius: 14px; padding: 14px; font-size: 20px; border: 2px solid #ec4899; background: #1a1226; color: #fff; }
+  select { width: 92%; padding: 12px; margin-top: 10px; border-radius: 12px; font-size: 16px; background: #1a1226; color: #fff; border: 1px solid #444; }
+  button { width: 92%; padding: 16px; margin-top: 12px; font-size: 20px; font-weight: bold; border: none; border-radius: 14px; background: #e11d48; color: #fff; cursor: pointer; }
+  .box { margin-top: 20px; padding: 14px; border: 1px dashed #ec4899; border-radius: 14px; }
+  input[type=file] { margin-top: 10px; color: #fff; }
   .quick { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 14px; }
   .quick button { width: auto; padding: 10px 16px; font-size: 16px; background: #312e81; margin: 0; }
 </style>
@@ -240,8 +236,6 @@ HTML_REMOTE = """<!DOCTYPE html>
     <option value="ar-IQ-RanaNeural">عراقي بنت (Rana)</option>
     <option value="ar-LB-RamiNeural">لبناني شب (Rami)</option>
   </select>
-  <input type="text" id="charUrl" placeholder="رابط صورة أو فيديو للشخصية (اختياري)" />
-
   <button onclick="speak()">🔊 خليها تحكي</button>
 
   <div class="quick">
@@ -251,21 +245,36 @@ HTML_REMOTE = """<!DOCTYPE html>
     <button onclick="quick('اضغط لايك وشير')">لايك وشير</button>
   </div>
 
+  <div class="box">
+    <div>📸 غيّر الشخصية من جهازك (صورة أو فيديو mp4)</div>
+    <input type="file" id="file" accept="image/*,video/mp4,video/webm" onchange="uploadChar()" />
+    <button style="background:#059669;" onclick="resetSvg()">↩️ رجّع الشخصية الافتراضية</button>
+  </div>
+
 <script>
-function quick(t) {
-  document.getElementById('txt').value = t;
-  speak();
-}
+function quick(t) { document.getElementById('txt').value = t; speak(); }
+
 async function speak() {
   const text = document.getElementById('txt').value.trim();
   if (!text) return;
   const voice = document.getElementById('voice').value;
-  const character_url = document.getElementById('charUrl').value.trim();
   await fetch('/api/speak', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ text, voice, character_url })
+    body: JSON.stringify({ text, voice })
   });
+}
+
+async function uploadChar() {
+  const f = document.getElementById('file').files[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append('file', f);
+  await fetch('/api/upload', { method: 'POST', body: fd });
+}
+
+async function resetSvg() {
+  await fetch('/api/reset-char', { method: 'POST' });
 }
 </script>
 </body>
@@ -285,11 +294,16 @@ async def handle_audio(request):
         return web.Response(status=404, text="No audio")
     return web.FileResponse(AUDIO_FILE)
 
+async def handle_character(request):
+    if not CHAR_FILE.exists():
+        return web.Response(status=404, text="No character")
+    ctype = "video/mp4" if state["char_type"] == "video" else "image/jpeg"
+    return web.FileResponse(CHAR_FILE, headers={"Content-Type": ctype})
+
 async def handle_speak(request):
     data = await request.json()
     text = (data.get("text") or "").strip()
     voice = data.get("voice") or VOICE
-    character_url = (data.get("character_url") or "").strip()
     if not text:
         return web.json_response({"ok": False, "error": "empty text"}, status=400)
 
@@ -301,17 +315,47 @@ async def handle_speak(request):
     state["ts"] = int(time.time() * 1000)
     state["text"] = text
     state["voice"] = voice
-    if character_url:
-        state["character_url"] = character_url
     return web.json_response({"ok": True, "ts": state["ts"]})
 
+async def handle_upload(request):
+    reader = await request.multipart()
+    field = await reader.next()
+    if field is None or field.name != "file":
+        return web.json_response({"ok": False, "error": "no file"}, status=400)
+
+    filename = (field.filename or "").lower()
+    data = await field.read(decode=False)
+
+    if filename.endswith((".mp4", ".webm")):
+        state["char_type"] = "video"
+    elif filename.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+        state["char_type"] = "image"
+    else:
+        return web.json_response({"ok": False, "error": "unsupported type"}, status=400)
+
+    CHAR_FILE.write_bytes(data)
+    state["char_ts"] = int(time.time() * 1000)
+    state["character_url"] = f"/character?ts={state['char_ts']}"
+    return web.json_response({"ok": True, "type": state["char_type"], "ts": state["char_ts"]})
+
+async def handle_reset_char(request):
+    state["char_type"] = "svg"
+    state["char_ts"] = int(time.time() * 1000)
+    state["character_url"] = ""
+    if CHAR_FILE.exists():
+        CHAR_FILE.unlink()
+    return web.json_response({"ok": True})
+
 async def main():
-    app = web.Application(client_max_size=10 * 1024 * 1024)
+    app = web.Application(client_max_size=50 * 1024 * 1024)
     app.router.add_get("/", handle_display)
     app.router.add_get("/remote", handle_remote)
     app.router.add_get("/status", handle_status)
     app.router.add_get("/audio", handle_audio)
+    app.router.add_get("/character", handle_character)
     app.router.add_post("/api/speak", handle_speak)
+    app.router.add_post("/api/upload", handle_upload)
+    app.router.add_post("/api/reset-char", handle_reset_char)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)

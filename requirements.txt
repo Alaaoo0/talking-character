@@ -1,2 +1,3 @@
 aiohttp
 edge-tts
+openai

@@ -140,7 +140,7 @@ HTML_DISPLAY = """<!DOCTYPE html>
 
 <div id="gate">
   <h2>اضغط لتفعيل الصوت والشخصية يا boss man</h2>
-  <button onclick="startShow()">🚀 تشغيل العرض</button>
+  <button id="startBtn">🚀 تشغيل العرض</button>
 </div>
 
 <div id="glow"></div>
@@ -177,8 +177,6 @@ HTML_DISPLAY = """<!DOCTYPE html>
 <audio id="player"></audio>
 
 <script type="module">
-import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
-
 const W = 480, H = 480;
 let audioCtx, analyser, dataArray, currentTs = 0, currentCharTs = 0, speaking = false;
 let faceLandmarker = null;
@@ -195,7 +193,6 @@ const customVid = document.getElementById('customVid');
 const svgChar = document.getElementById('svgChar');
 const ctx = customCanvas.getContext('2d');
 
-// أوف سكرين للصورة الأصلية بعد الرسم بـ cover
 const baseCanvas = document.createElement('canvas');
 baseCanvas.width = W;
 baseCanvas.height = H;
@@ -210,12 +207,13 @@ let nextBlinkAt = 2500;
 let blinkValue = 0;
 
 async function initVision() {
-  if (visionReady) return;
+  if (visionReady || faceLandmarker) return;
   try {
-    const vision = await FilesetResolver.forVisionTasks(
+    const vision = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs");
+    const fileset = await vision.FilesetResolver.forVisionTasks(
       "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
     );
-    faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+    faceLandmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
       baseOptions: {
         modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
         delegate: "GPU"
@@ -255,7 +253,6 @@ function prepareImage(url) {
     const ox = (W - dw) / 2, oy = (H - dh) / 2;
     bctx.drawImage(img, ox, oy, dw, dh);
 
-    // عيّنة لون البشرة من الخد الأيسر تقريباً
     try {
       const sample = bctx.getImageData(W * 0.35, H * 0.55, 1, 1).data;
       skinColor = `rgb(${sample[0]},${sample[1]},${sample[2]})`;
@@ -322,7 +319,7 @@ function prepareImage(url) {
         lEye: { x: W * 0.38, y: H * 0.42, w: W * 0.13, h: H * 0.055 },
         rEye: { x: W * 0.62, y: H * 0.42, w: W * 0.13, h: H * 0.055 }
       };
-      console.log("⚠️ Fallback mode شغال (ما اكتشف وجه)");
+      console.log("⚠️ Fallback mode شغال");
     }
 
     svgChar.style.display = 'none';
@@ -343,7 +340,6 @@ function drawFace(level) {
 
   const delta = level * fd.mouthW * 0.42;
 
-  // 1) تشويه الفك السفلي (نزول الشفة السفلى والذقن مع الصوت)
   if (delta > 0.4) {
     const warpStartY = Math.max(0, Math.floor(fd.mouthBotY - 1));
     const warpEndY = Math.min(H, Math.floor(fd.mouthBotY + fd.mouthW * 1.6));
@@ -366,7 +362,6 @@ function drawFace(level) {
     }
   }
 
-  // 2) تجويف الفم الداخلي بين الشفتين
   const mouthGapH = Math.max(1.5, (fd.mouthBotY - fd.mouthTopY) + delta);
   const mcx = fd.mouthCx;
   const mcy = fd.mouthTopY + mouthGapH / 2;
@@ -379,7 +374,6 @@ function drawFace(level) {
     ctx.fillStyle = "#240508";
     ctx.fill();
 
-    // لسان صغير بأسفل الفم
     if (mouthGapH > 6) {
       ctx.beginPath();
       ctx.ellipse(mcx, fd.mouthTopY + mouthGapH * 0.78, mw * 0.26, Math.max(2, mouthGapH * 0.22), 0, 0, Math.PI * 2);
@@ -387,7 +381,6 @@ function drawFace(level) {
       ctx.fill();
     }
 
-    // حدود شفايف ناعمة
     ctx.strokeStyle = "rgba(136, 19, 55, 0.75)";
     ctx.lineWidth = Math.max(2, fd.mouthW * 0.025);
     ctx.beginPath();
@@ -396,7 +389,6 @@ function drawFace(level) {
     ctx.restore();
   }
 
-  // 3) رمشة العيون
   if (blinkValue > 0.05) {
     for (const eye of [fd.lEye, fd.rEye]) {
       ctx.save();
@@ -419,7 +411,10 @@ function drawFace(level) {
 }
 
 function startShow() {
-  document.getElementById('gate').style.display = 'none';
+  console.log("🚀 startShow pressed");
+  const gate = document.getElementById('gate');
+  if (gate) gate.style.display = 'none';
+
   if (!audioCtx) {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     const src = audioCtx.createMediaElementSource(player);
@@ -469,7 +464,6 @@ function animate(now) {
     level = Math.min(1, rms * 5.2);
   }
 
-  // حركة الرمش
   blinkTimer += dt;
   if (blinkTimer > nextBlinkAt) {
     blinkValue = 1;
@@ -482,7 +476,6 @@ function animate(now) {
     blinkValue *= 0.8;
   }
 
-  // حركة SVG الافتراضي
   if (svgChar.style.display !== 'none') {
     if (speaking && analyser) {
       mouthSvg.setAttribute('ry', 5 + level * 28);
@@ -495,12 +488,10 @@ function animate(now) {
     }
   }
 
-  // حركة الصورة على الكانفاس
   if (customCanvas.style.display !== 'none' && charImage) {
     drawFace(level);
   }
 
-  // اهتزاز ونبض الحاوية والهالة مع الصوت
   if (speaking) {
     wrap.style.transform = `scale(${1 + level * 0.07}) translateY(${-level * 6}px) rotate(${(level-0.3)*3}deg)`;
     glow.style.transform = `scale(${0.85 + level * 0.5})`;
@@ -531,6 +522,10 @@ async function poll() {
   } catch(e) {}
   setTimeout(poll, 450);
 }
+
+// ربط الدوال بالـ window عشان onclick يلاقيها
+window.startShow = startShow;
+document.getElementById('startBtn').addEventListener('click', startShow);
 </script>
 </body>
 </html>"""

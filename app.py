@@ -1,10 +1,12 @@
 import asyncio
 import os
 import re
+import shutil
 import time
 from pathlib import Path
-from aiohttp import web, ClientSession
+from aiohttp import web
 import edge_tts
+from gradio_client import Client, handle_file
 
 PORT = int(os.getenv("PORT", "10000"))
 AUDIO_FILE = Path("latest_audio.mp3")
@@ -12,22 +14,20 @@ CHAR_FILE = Path("character_media")
 VIDEO_FILE = Path("latest_talk.mp4")
 DEFAULT_VOICE = "ar-EG-SalmaNeural"
 
+HF_SPACE_ID = os.getenv("HF_SPACE_ID", "vinthony/SadTalker").strip()
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL").strip()
-
-REPLICATE_API_TOKEN = os.getenv("REPLICATE_API_TOKEN", "").strip()
-LIPSYNC_MODEL = os.getenv("LIPSYNC_MODEL", "sync/lipsync-2").strip()  # أو lucataco/live-portrait أو bytedance/omni-human
-
-# لازم رابط Render العام عشان موديل الـ Lipsync يقدر يسحب الصورة والصوت
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
 
 state = {
     "ts": 0,
     "audio_ts": 0,
     "video_ts": 0,
     "char_ts": 0,
-    "char_type": "svg",
+    "char_type": "image",
     "text": "",
     "voice": DEFAULT_VOICE,
     "status": "idle",
@@ -55,6 +55,7 @@ async def synthesize_tts(text: str, voice: str, out_path: Path):
         raise ValueError("النص فاضي")
 
     if ELEVENLABS_API_KEY:
+        from aiohttp import ClientSession
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
         headers = {"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json"}
         payload = {
@@ -70,6 +71,7 @@ async def synthesize_tts(text: str, voice: str, out_path: Path):
         return
 
     if OPENAI_API_KEY:
+        from aiohttp import ClientSession
         url = "https://api.openai.com/v1/audio/speech"
         headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
         payload = {
@@ -89,65 +91,63 @@ async def synthesize_tts(text: str, voice: str, out_path: Path):
     communicate = edge_tts.Communicate(clean, voice, rate="+10%", pitch="+3Hz")
     await communicate.save(str(out_path))
 
-async def run_replicate_lipsync(image_url: str, audio_url: str, out_video: Path):
-    if not REPLICATE_API_TOKEN:
-        return False
+def call_hf_sadtalker(image_path: Path, audio_path: Path, out_video: Path):
+    kwargs = {}
+    if HF_TOKEN:
+        kwargs["token"] = HF_TOKEN
+    client = Client(HF_SPACE_ID, **kwargs)
 
-    headers = {
-        "Authorization": f"Bearer {REPLICATE_API_TOKEN}",
-        "Content-Type": "application/json",
-        "Prefer": "wait=60",
-    }
+    # نحاول نقرأ أسماء البارامترات من الـ API عشان نشتغل مع أي نسخة من الـ Space
+    try:
+        api_info = client.view_api(return_format="dict")
+        endpoints = api_info.get("named_endpoints", {})
+        if not endpoints:
+            endpoints = api_info.get("unnamed_endpoints", {})
+        ep = next(iter(endpoints.values()))
+        params = ep.get("parameters", [])
+        call_kwargs = {}
+        for p in params:
+            name = (p.get("parameter_name") or p.get("name") or "").lower()
+            if any(k in name for k in ("source", "image", "photo", "img")):
+                call_kwargs[p.get("parameter_name") or p.get("name")] = handle_file(str(image_path))
+            elif any(k in name for k in ("audio", "driven", "wav", "voice")):
+                call_kwargs[p.get("parameter_name") or p.get("name")] = handle_file(str(audio_path))
+            elif "preprocess" in name:
+                call_kwargs[p.get("parameter_name") or p.get("name")] = "full"
+            elif "still" in name:
+                call_kwargs[p.get("parameter_name") or p.get("name")] = False
+            elif "enhancer" in name:
+                call_kwargs[p.get("parameter_name") or p.get("name")] = "gfpgan"
+        result = client.predict(**call_kwargs)
+    except Exception:
+        # fallback مباشر لأشهر تواقيع SadTalker
+        result = client.predict(
+            handle_file(str(image_path)),
+            handle_file(str(audio_path)),
+            "full",
+            False,
+            "gfpgan",
+            api_name="/test",
+        )
 
-    # يدعم الموديلات اللي بتاخد صورة + صوت (LivePortrait / Sync / OmniHuman)
-    payload = {
-        "input": {
-            "image": image_url,
-            "image_url": image_url,
-            "source_image": image_url,
-            "audio": audio_url,
-            "audio_url": audio_url,
-            "mp3": audio_url,
-        }
-    }
+    video_src = None
+    if isinstance(result, str):
+        video_src = result
+    elif isinstance(result, (list, tuple)):
+        for item in result:
+            if isinstance(item, str) and item.lower().endswith((".mp4", ".webm", ".mov")):
+                video_src = item
+                break
+        if not video_src:
+            video_src = result[0]
+    elif isinstance(result, dict):
+        video_src = result.get("video") or result.get("path") or result.get("name")
 
-    url = f"https://api.replicate.com/v1/models/{LIPSYNC_MODEL}/predictions"
-    async with ClientSession() as session:
-        async with session.post(url, json=payload, headers=headers) as resp:
-            data = await resp.json()
-            if resp.status >= 400:
-                raise RuntimeError(f"Replicate error {resp.status}: {data}")
+    if not video_src or not Path(video_src).exists():
+        raise RuntimeError(f"ما رجع فيديو صالح من الـ Space: {result}")
 
-            pred = data
-            poll_url = pred.get("urls", {}).get("get")
-            if poll_url and pred.get("status") not in ("succeeded", "failed", "canceled"):
-                while True:
-                    await asyncio.sleep(3)
-                    async with session.get(poll_url, headers={"Authorization": f"Bearer {REPLICATE_API_TOKEN}"}) as pr:
-                        pred = await pr.json()
-                    if pred.get("status") in ("succeeded", "failed", "canceled"):
-                        break
-
-            if pred.get("status") != "succeeded":
-                raise RuntimeError(f"Lipsync failed: {pred.get('error') or pred.get('status')}")
-
-            output = pred.get("output")
-            video_url = None
-            if isinstance(output, str):
-                video_url = output
-            elif isinstance(output, list) and output:
-                video_url = output[0]
-            elif isinstance(output, dict):
-                video_url = output.get("video") or output.get("url")
-
-            if not video_url:
-                raise RuntimeError(f"No video in output: {output}")
-
-            async with session.get(video_url) as vr:
-                if vr.status != 200:
-                    raise RuntimeError("Failed downloading result video")
-                out_video.write_bytes(await vr.read())
-            return True
+    shutil.copyfile(video_src, out_video)
+    return out_video
 
 async def process_speak(text: str, voice: str):
     state["status"] = "tts"
@@ -161,20 +161,21 @@ async def process_speak(text: str, voice: str):
     state["text"] = text
     state["voice"] = voice
 
-    if REPLICATE_API_TOKEN and CHAR_FILE.exists() and PUBLIC_BASE_URL:
-        state["status"] = "lipsync"
-        image_url = f"{PUBLIC_BASE_URL}/character?ts={state['char_ts']}"
-        audio_url = f"{PUBLIC_BASE_URL}/audio?ts={state['audio_ts']}"
-        try:
-            await run_replicate_lipsync(image_url, audio_url, VIDEO_FILE)
-            state["video_ts"] = int(time.time() * 1000)
-            state["status"] = "ready_video"
-        except Exception as e:
-            state["error"] = str(e)
-            state["status"] = "fallback_audio"
-            print(f"⚠️ Lipsync فشل: {e}", flush=True)
-    else:
-        state["status"] = "ready_audio"
+    if not CHAR_FILE.exists():
+        state["status"] = "no_character"
+        state["error"] = "ارفع صورة الشخصية أولاً من الريموت"
+        state["ts"] = int(time.time() * 1000)
+        return
+
+    state["status"] = "lipsync"
+    try:
+        await asyncio.to_thread(call_hf_sadtalker, CHAR_FILE, AUDIO_FILE, VIDEO_FILE)
+        state["video_ts"] = int(time.time() * 1000)
+        state["status"] = "ready_video"
+    except Exception as e:
+        state["error"] = str(e)
+        state["status"] = "error"
+        print(f"❌ SadTalker HF error: {e}", flush=True)
 
     state["ts"] = int(time.time() * 1000)
 
@@ -185,34 +186,13 @@ HTML_DISPLAY = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>الشخصية الحقيقية</title>
 <style>
-  body {
-    margin: 0; height: 100vh; overflow: hidden;
-    background: #07060a; color: #fff; font-family: system-ui, sans-serif;
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-  }
-  #gate {
-    position: fixed; inset: 0; background: rgba(5,5,10,0.96);
-    display: flex; flex-direction: column; align-items: center; justify-content: center;
-    z-index: 50; gap: 16px; text-align: center; padding: 20px;
-  }
-  #gate button {
-    padding: 18px 36px; font-size: 22px; font-weight: bold;
-    background: #e11d48; color: #fff; border: none; border-radius: 16px;
-    cursor: pointer; box-shadow: 0 0 30px #e11d4888;
-  }
-  #stage {
-    position: relative; width: 420px; max-width: 92vw; aspect-ratio: 9/16;
-    border-radius: 24px; overflow: hidden; border: 3px solid #ec4899;
-    box-shadow: 0 0 60px #ec489966; background: #150e20;
-  }
-  #talkVideo, #customImg {
-    width: 100%; height: 100%; object-fit: cover; display: none;
-  }
-  #subtitle {
-    margin-top: 18px; font-size: 24px; font-weight: bold;
-    color: #f9a8d4; text-align: center; max-width: 85vw;
-    min-height: 36px;
-  }
+  body { margin:0; height:100vh; overflow:hidden; background:#07060a; color:#fff; font-family:system-ui,sans-serif; display:flex; flex-direction:column; align-items:center; justify-content:center; }
+  #gate { position:fixed; inset:0; background:rgba(5,5,10,.96); display:flex; flex-direction:column; align-items:center; justify-content:center; z-index:50; gap:16px; text-align:center; padding:20px; }
+  #gate button { padding:18px 36px; font-size:22px; font-weight:bold; background:#e11d48; color:#fff; border:none; border-radius:16px; cursor:pointer; box-shadow:0 0 30px #e11d4888; }
+  #stage { position:relative; width:420px; max-width:92vw; aspect-ratio:9/16; border-radius:24px; overflow:hidden; border:3px solid #ec4899; box-shadow:0 0 60px #ec489966; background:#150e20; }
+  #talkVideo, #customImg { width:100%; height:100%; object-fit:cover; display:none; }
+  #status { margin-top:10px; font-size:14px; color:#f472b6; }
+  #subtitle { margin-top:14px; font-size:24px; font-weight:bold; color:#f9a8d4; text-align:center; max-width:85vw; min-height:36px; }
 </style>
 </head>
 <body>
@@ -225,25 +205,19 @@ HTML_DISPLAY = """<!DOCTYPE html>
   <video id="talkVideo" playsinline autoplay></video>
   <img id="customImg" alt="character" />
 </div>
-<div id="subtitle">جاهزة...</div>
-<audio id="player"></audio>
+<div id="status">جاهزة...</div>
+<div id="subtitle"></div>
 
 <script>
-let currentCharTs = 0, currentVideoTs = 0, currentAudioTs = 0;
+let currentCharTs = 0, currentVideoTs = 0;
 const video = document.getElementById('talkVideo');
 const img = document.getElementById('customImg');
-const player = document.getElementById('player');
 const subtitle = document.getElementById('subtitle');
+const statusEl = document.getElementById('status');
 
 function startShow() {
   document.getElementById('gate').style.display = 'none';
   poll();
-}
-
-function showCharacter(ts) {
-  img.src = '/character?ts=' + ts;
-  img.style.display = 'block';
-  video.style.display = 'none';
 }
 
 async function poll() {
@@ -253,8 +227,14 @@ async function poll() {
 
     if (d.char_ts && d.char_ts !== currentCharTs) {
       currentCharTs = d.char_ts;
-      showCharacter(d.char_ts);
+      img.src = '/character?ts=' + d.char_ts;
+      img.style.display = 'block';
+      video.style.display = 'none';
     }
+
+    statusEl.textContent = d.status === 'lipsync' ? '🎬 عم يولّد الفيديو...' :
+                           d.status === 'tts' ? '🔊 عم يجهز الصوت...' :
+                           d.error ? ('⚠️ ' + d.error) : 'جاهزة';
 
     if (d.video_ts && d.video_ts !== currentVideoTs) {
       currentVideoTs = d.video_ts;
@@ -263,14 +243,9 @@ async function poll() {
       video.src = '/video?ts=' + d.video_ts;
       video.play().catch(()=>{});
       subtitle.textContent = d.text;
-    } else if (d.audio_ts && d.audio_ts !== currentAudioTs && !d.video_ts) {
-      currentAudioTs = d.audio_ts;
-      subtitle.textContent = d.text;
-      player.src = '/audio?ts=' + d.audio_ts;
-      player.play().catch(()=>{});
     }
   } catch(e) {}
-  setTimeout(poll, 800);
+  setTimeout(poll, 1000);
 }
 
 document.getElementById('startBtn').addEventListener('click', startShow);
@@ -286,17 +261,18 @@ HTML_REMOTE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ريموت boss man</title>
 <style>
-  body { margin: 0; padding: 24px; background: #0f0b17; color: #fff; font-family: system-ui, sans-serif; text-align: center; }
-  h1 { font-size: 24px; color: #f472b6; }
-  textarea { width: 92%; height: 100px; border-radius: 14px; padding: 14px; font-size: 20px; border: 2px solid #ec4899; background: #1a1226; color: #fff; }
-  select { width: 92%; padding: 12px; margin-top: 10px; border-radius: 12px; font-size: 16px; background: #1a1226; color: #fff; border: 1px solid #444; }
-  button { width: 92%; padding: 16px; margin-top: 12px; font-size: 20px; font-weight: bold; border: none; border-radius: 14px; background: #e11d48; color: #fff; cursor: pointer; }
-  .box { margin-top: 20px; padding: 14px; border: 1px dashed #ec4899; border-radius: 14px; }
-  input[type=file] { margin-top: 10px; color: #fff; }
+  body { margin:0; padding:24px; background:#0f0b17; color:#fff; font-family:system-ui,sans-serif; text-align:center; }
+  h1 { font-size:24px; color:#f472b6; }
+  textarea { width:92%; height:100px; border-radius:14px; padding:14px; font-size:20px; border:2px solid #ec4899; background:#1a1226; color:#fff; }
+  select { width:92%; padding:12px; margin-top:10px; border-radius:12px; font-size:16px; background:#1a1226; color:#fff; border:1px solid #444; }
+  button { width:92%; padding:16px; margin-top:12px; font-size:20px; font-weight:bold; border:none; border-radius:14px; background:#e11d48; color:#fff; cursor:pointer; }
+  .box { margin-top:20px; padding:14px; border:1px dashed #ec4899; border-radius:14px; }
+  input[type=file] { margin-top:10px; color:#fff; }
 </style>
 </head>
 <body>
   <h1>🎮 ريموت boss man</h1>
+
   <div class="box">
     <div>📸 ارفع صورة الشخصية الحقيقية</div>
     <input type="file" id="file" accept="image/*" onchange="uploadChar()" />
@@ -356,8 +332,7 @@ async def handle_video(request):
 async def handle_character(request):
     if not CHAR_FILE.exists():
         return web.Response(status=404, text="No character")
-    ctype = "image/jpeg"
-    return web.FileResponse(CHAR_FILE, headers={"Content-Type": ctype})
+    return web.FileResponse(CHAR_FILE, headers={"Content-Type": "image/jpeg"})
 
 async def handle_speak(request):
     data = await request.json()
@@ -365,7 +340,6 @@ async def handle_speak(request):
     voice = data.get("voice") or DEFAULT_VOICE
     if not text:
         return web.json_response({"ok": False, "error": "empty"}, status=400)
-
     asyncio.create_task(process_speak(text, voice))
     return web.json_response({"ok": True})
 
@@ -397,7 +371,7 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"🔥 Real talking character live on {PORT}", flush=True)
+    print(f"🔥 HF SadTalker bridge live on {PORT}", flush=True)
     await asyncio.Event().wait()
 
 if __name__ == "__main__":

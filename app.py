@@ -1,23 +1,110 @@
 import asyncio
 import os
+import re
 import time
 from pathlib import Path
-from aiohttp import web
+from aiohttp import web, ClientSession
 import edge_tts
 
 PORT = int(os.getenv("PORT", "10000"))
 AUDIO_FILE = Path("latest.mp3")
-CHAR_FILE = Path("character_media")  # بدون امتداد عشان نخزن النوع
-VOICE = "ar-LB-LaylaNeural"
+CHAR_FILE = Path("character_media")
+DEFAULT_VOICE = "ar-EG-SalmaNeural"
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
+ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL").strip()
 
 state = {
     "ts": 0,
     "text": "",
-    "voice": VOICE,
-    "character_url": "",
-    "char_type": "svg",  # svg | image | video
+    "voice": DEFAULT_VOICE,
+    "char_type": "svg",
     "char_ts": 0,
 }
+
+# قاموس نطق الكلمات الأجنبية والترندات عشان ما تنطق غلط
+SLANG_MAP = {
+    "لايكات": "likes",
+    "لايك": "like",
+    "شير": "share",
+    "فولو": "follow",
+    "كومنت": "comment",
+    "كومنتات": "comments",
+    "تيك توك": "TikTok",
+    "تيكتوك": "TikTok",
+    "لايف": "live",
+    "ريلز": "Reels",
+    "اكسبلور": "explore",
+    "سبسكرايب": "subscribe",
+    "اونلاين": "online",
+    "جيف": "GIF",
+    "ميم": "meme",
+    "ترند": "trend",
+    "باسورد": "password",
+    "بوكس": "box",
+}
+
+def normalize_text_for_tts(text: str) -> str:
+    # شيل الإيموجي والرموز الغريبة اللي بتخرب النطق
+    text = re.sub(r"[\U00010000-\U0010ffff]", "", text)
+    text = re.sub(r"[^\w\s\u0600-\u06FF،.!?]", " ", text)
+    for ar, en in SLANG_MAP.items():
+        text = re.sub(rf"\b{re.escape(ar)}\b", en, text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+async def synthesize_tts(text: str, voice: str, out_path: Path):
+    clean = normalize_text_for_tts(text)
+    if not clean:
+        raise ValueError("النص فاضي بعد التنظيف")
+
+    # 1) ElevenLabs إذا موجود مفتاح
+    if ELEVENLABS_API_KEY:
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
+        headers = {"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json"}
+        payload = {
+            "text": clean,
+            "model_id": "eleven_multilingual_v2",
+            "voice_settings": {"stability": 0.35, "similarity_boost": 0.8, "style": 0.45},
+        }
+        async with ClientSession() as session:
+            async with session.post(url, json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"ElevenLabs error {resp.status}: {await resp.text()}")
+                out_path.write_bytes(await resp.read())
+        return
+
+    # 2) OpenAI TTS إذا موجود مفتاح (بشري جداً)
+    if OPENAI_API_KEY:
+        url = "https://api.openai.com/v1/audio/speech"
+        headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
+        payload = {
+            "model": "gpt-4o-mini-tts",
+            "voice": "nova",
+            "input": clean,
+            "instructions": (
+                "Speak like a lively, casual Arab TikTok live streamer. "
+                "Natural fast pace, warm energetic tone, natural Arabic pronunciation, "
+                "and pronounce English words like like, share, follow correctly."
+            ),
+            "response_format": "mp3",
+        }
+        async with ClientSession() as session:
+            async with session.post(url, json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"OpenAI TTS error {resp.status}: {await resp.text()}")
+                out_path.write_bytes(await resp.read())
+        return
+
+    # 3) الافتراضي المجاني: Edge TTS مع ضبط النبرة والسرعة
+    communicate = edge_tts.Communicate(
+        clean,
+        voice,
+        rate="+10%",
+        pitch="+3Hz",
+    )
+    await communicate.save(str(out_path))
 
 HTML_DISPLAY = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -229,10 +316,10 @@ HTML_REMOTE = """<!DOCTYPE html>
   <h1>🎮 ريموت boss man</h1>
   <textarea id="txt" placeholder="اكتب أي شي بدك الشخصية تحكيه..."></textarea>
   <select id="voice">
+    <option value="ar-EG-SalmaNeural">مصري بنت (Salma) — طبيعي</option>
     <option value="ar-LB-LaylaNeural">لبناني بنت (Layla)</option>
-    <option value="ar-EG-SalmaNeural">مصري بنت (Salma)</option>
-    <option value="ar-SA-ZariyahNeural">سعودي بنت (Zariyah)</option>
     <option value="ar-SY-AmanyNeural">سوري بنت (Amany)</option>
+    <option value="ar-SA-ZariyahNeural">سعودي بنت (Zariyah)</option>
     <option value="ar-IQ-RanaNeural">عراقي بنت (Rana)</option>
     <option value="ar-LB-RamiNeural">لبناني شب (Rami)</option>
   </select>
@@ -240,9 +327,9 @@ HTML_REMOTE = """<!DOCTYPE html>
 
   <div class="quick">
     <button onclick="quick('مرحبا كيفك')">مرحبا</button>
-    <button onclick="quick('شو أخبارك اليوم')">شو أخبارك</button>
+    <button onclick="quick('اعمل لايك وشير وفولو يا شباب')">لايك وشير</button>
     <button onclick="quick('أنا جاهز للبث')">جاهز للبث</button>
-    <button onclick="quick('اضغط لايك وشير')">لايك وشير</button>
+    <button onclick="quick('اكتبوا كومنتات حلوة')">كومنتات</button>
   </div>
 
   <div class="box">
@@ -303,13 +390,12 @@ async def handle_character(request):
 async def handle_speak(request):
     data = await request.json()
     text = (data.get("text") or "").strip()
-    voice = data.get("voice") or VOICE
+    voice = data.get("voice") or DEFAULT_VOICE
     if not text:
         return web.json_response({"ok": False, "error": "empty text"}, status=400)
 
     tmp = Path(f"tmp_{int(time.time()*1000)}.mp3")
-    communicate = edge_tts.Communicate(text, voice)
-    await communicate.save(str(tmp))
+    await synthesize_tts(text, voice, tmp)
     tmp.replace(AUDIO_FILE)
 
     state["ts"] = int(time.time() * 1000)
@@ -335,13 +421,11 @@ async def handle_upload(request):
 
     CHAR_FILE.write_bytes(data)
     state["char_ts"] = int(time.time() * 1000)
-    state["character_url"] = f"/character?ts={state['char_ts']}"
     return web.json_response({"ok": True, "type": state["char_type"], "ts": state["char_ts"]})
 
 async def handle_reset_char(request):
     state["char_type"] = "svg"
     state["char_ts"] = int(time.time() * 1000)
-    state["character_url"] = ""
     if CHAR_FILE.exists():
         CHAR_FILE.unlink()
     return web.json_response({"ok": True})

@@ -7,20 +7,31 @@ from aiohttp import web, ClientSession
 import edge_tts
 
 PORT = int(os.getenv("PORT", "10000"))
-AUDIO_FILE = Path("latest.mp3")
+AUDIO_FILE = Path("latest_audio.mp3")
 CHAR_FILE = Path("character_media")
+VIDEO_FILE = Path("latest_talk.mp4")
 DEFAULT_VOICE = "ar-EG-SalmaNeural"
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "").strip()
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL").strip()
 
+REPLICATE_API_TOKEN = os.getenv("REPLICATE_API_TOKEN", "").strip()
+LIPSYNC_MODEL = os.getenv("LIPSYNC_MODEL", "sync/lipsync-2").strip()  # أو lucataco/live-portrait أو bytedance/omni-human
+
+# لازم رابط Render العام عشان موديل الـ Lipsync يقدر يسحب الصورة والصوت
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+
 state = {
     "ts": 0,
+    "audio_ts": 0,
+    "video_ts": 0,
+    "char_ts": 0,
+    "char_type": "svg",
     "text": "",
     "voice": DEFAULT_VOICE,
-    "char_type": "svg",
-    "char_ts": 0,
+    "status": "idle",
+    "error": "",
 }
 
 SLANG_MAP = {
@@ -41,7 +52,7 @@ def normalize_text_for_tts(text: str) -> str:
 async def synthesize_tts(text: str, voice: str, out_path: Path):
     clean = normalize_text_for_tts(text)
     if not clean:
-        raise ValueError("النص فاضي بعد التنظيف")
+        raise ValueError("النص فاضي")
 
     if ELEVENLABS_API_KEY:
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
@@ -54,7 +65,7 @@ async def synthesize_tts(text: str, voice: str, out_path: Path):
         async with ClientSession() as session:
             async with session.post(url, json=payload, headers=headers) as resp:
                 if resp.status != 200:
-                    raise RuntimeError(f"ElevenLabs error {resp.status}: {await resp.text()}")
+                    raise RuntimeError(f"ElevenLabs {resp.status}: {await resp.text()}")
                 out_path.write_bytes(await resp.read())
         return
 
@@ -65,39 +76,122 @@ async def synthesize_tts(text: str, voice: str, out_path: Path):
             "model": "gpt-4o-mini-tts",
             "voice": "nova",
             "input": clean,
-            "instructions": (
-                "Speak like a lively, casual Arab TikTok live streamer. "
-                "Natural fast pace, warm energetic tone, natural Arabic pronunciation, "
-                "and pronounce English words like like, share, follow correctly."
-            ),
+            "instructions": "Speak like a lively, casual Arab TikTok streamer. Natural fast warm tone.",
             "response_format": "mp3",
         }
         async with ClientSession() as session:
             async with session.post(url, json=payload, headers=headers) as resp:
                 if resp.status != 200:
-                    raise RuntimeError(f"OpenAI TTS error {resp.status}: {await resp.text()}")
+                    raise RuntimeError(f"OpenAI TTS {resp.status}: {await resp.text()}")
                 out_path.write_bytes(await resp.read())
         return
 
     communicate = edge_tts.Communicate(clean, voice, rate="+10%", pitch="+3Hz")
     await communicate.save(str(out_path))
 
+async def run_replicate_lipsync(image_url: str, audio_url: str, out_video: Path):
+    if not REPLICATE_API_TOKEN:
+        return False
+
+    headers = {
+        "Authorization": f"Bearer {REPLICATE_API_TOKEN}",
+        "Content-Type": "application/json",
+        "Prefer": "wait=60",
+    }
+
+    # يدعم الموديلات اللي بتاخد صورة + صوت (LivePortrait / Sync / OmniHuman)
+    payload = {
+        "input": {
+            "image": image_url,
+            "image_url": image_url,
+            "source_image": image_url,
+            "audio": audio_url,
+            "audio_url": audio_url,
+            "mp3": audio_url,
+        }
+    }
+
+    url = f"https://api.replicate.com/v1/models/{LIPSYNC_MODEL}/predictions"
+    async with ClientSession() as session:
+        async with session.post(url, json=payload, headers=headers) as resp:
+            data = await resp.json()
+            if resp.status >= 400:
+                raise RuntimeError(f"Replicate error {resp.status}: {data}")
+
+            pred = data
+            poll_url = pred.get("urls", {}).get("get")
+            if poll_url and pred.get("status") not in ("succeeded", "failed", "canceled"):
+                while True:
+                    await asyncio.sleep(3)
+                    async with session.get(poll_url, headers={"Authorization": f"Bearer {REPLICATE_API_TOKEN}"}) as pr:
+                        pred = await pr.json()
+                    if pred.get("status") in ("succeeded", "failed", "canceled"):
+                        break
+
+            if pred.get("status") != "succeeded":
+                raise RuntimeError(f"Lipsync failed: {pred.get('error') or pred.get('status')}")
+
+            output = pred.get("output")
+            video_url = None
+            if isinstance(output, str):
+                video_url = output
+            elif isinstance(output, list) and output:
+                video_url = output[0]
+            elif isinstance(output, dict):
+                video_url = output.get("video") or output.get("url")
+
+            if not video_url:
+                raise RuntimeError(f"No video in output: {output}")
+
+            async with session.get(video_url) as vr:
+                if vr.status != 200:
+                    raise RuntimeError("Failed downloading result video")
+                out_video.write_bytes(await vr.read())
+            return True
+
+async def process_speak(text: str, voice: str):
+    state["status"] = "tts"
+    state["error"] = ""
+
+    tmp_audio = Path(f"tmp_audio_{int(time.time()*1000)}.mp3")
+    await synthesize_tts(text, voice, tmp_audio)
+    tmp_audio.replace(AUDIO_FILE)
+
+    state["audio_ts"] = int(time.time() * 1000)
+    state["text"] = text
+    state["voice"] = voice
+
+    if REPLICATE_API_TOKEN and CHAR_FILE.exists() and PUBLIC_BASE_URL:
+        state["status"] = "lipsync"
+        image_url = f"{PUBLIC_BASE_URL}/character?ts={state['char_ts']}"
+        audio_url = f"{PUBLIC_BASE_URL}/audio?ts={state['audio_ts']}"
+        try:
+            await run_replicate_lipsync(image_url, audio_url, VIDEO_FILE)
+            state["video_ts"] = int(time.time() * 1000)
+            state["status"] = "ready_video"
+        except Exception as e:
+            state["error"] = str(e)
+            state["status"] = "fallback_audio"
+            print(f"⚠️ Lipsync فشل: {e}", flush=True)
+    else:
+        state["status"] = "ready_audio"
+
+    state["ts"] = int(time.time() * 1000)
+
 HTML_DISPLAY = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>الشخصية المتحركة</title>
+<title>الشخصية الحقيقية</title>
 <style>
-  * { box-sizing: border-box; }
   body {
     margin: 0; height: 100vh; overflow: hidden;
-    background: radial-gradient(circle at center, #1b102b 0%, #07060a 100%);
-    color: #fff; font-family: system-ui, sans-serif;
+    background: #07060a; color: #fff; font-family: system-ui, sans-serif;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
   }
   #gate {
-    position: fixed; inset: 0; background: rgba(5,5,10,0.95);
+    position: fixed; inset: 0; background: rgba(5,5,10,0.96);
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     z-index: 50; gap: 16px; text-align: center; padding: 20px;
   }
@@ -107,425 +201,80 @@ HTML_DISPLAY = """<!DOCTYPE html>
     cursor: pointer; box-shadow: 0 0 30px #e11d4888;
   }
   #stage {
-    position: relative; width: 360px; height: 360px;
-    display: flex; align-items: center; justify-content: center;
+    position: relative; width: 420px; max-width: 92vw; aspect-ratio: 9/16;
+    border-radius: 24px; overflow: hidden; border: 3px solid #ec4899;
+    box-shadow: 0 0 60px #ec489966; background: #150e20;
   }
-  #glow {
-    position: absolute; inset: -30px; border-radius: 50%;
-    background: radial-gradient(circle, #ec489955 0%, transparent 70%);
-    transform: scale(0.8); transition: transform 0.08s;
-    z-index: 0;
-  }
-  #avatarWrap {
-    position: relative; z-index: 1;
-    width: 320px; height: 320px; border-radius: 50%;
-    overflow: hidden; border: 4px solid #ec4899;
-    box-shadow: 0 0 50px #ec489966; background: #150e20;
-    display: flex; align-items: center; justify-content: center;
-    transition: transform 0.08s;
-  }
-  #customCanvas, #customVid {
+  #talkVideo, #customImg {
     width: 100%; height: 100%; object-fit: cover; display: none;
   }
-  #svgChar { width: 100%; height: 100%; display: block; }
-  #mouth { transition: ry 0.05s, transform 0.05s; transform-origin: 160px 175px; }
   #subtitle {
-    margin-top: 24px; font-size: 28px; font-weight: bold;
+    margin-top: 18px; font-size: 24px; font-weight: bold;
     color: #f9a8d4; text-align: center; max-width: 85vw;
-    min-height: 40px; text-shadow: 0 0 15px #ec4899;
+    min-height: 36px;
   }
 </style>
 </head>
 <body>
-
 <div id="gate">
-  <h2>اضغط لتفعيل الصوت والشخصية يا boss man</h2>
-  <button id="startBtn">🚀 تشغيل العرض</button>
+  <h2>اضغط لتشغيل الشخصية الحقيقية يا boss man</h2>
+  <button id="startBtn">🚀 تشغيل</button>
 </div>
 
-<div id="glow"></div>
 <div id="stage">
-  <div id="avatarWrap">
-    <canvas id="customCanvas" width="480" height="480"></canvas>
-    <video id="customVid" autoplay loop muted playsinline></video>
-    <svg id="svgChar" viewBox="0 0 320 320">
-      <defs>
-        <radialGradient id="bg" cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stop-color="#3b0764"/>
-          <stop offset="100%" stop-color="#0f071a"/>
-        </radialGradient>
-      </defs>
-      <circle cx="160" cy="160" r="160" fill="url(#bg)"/>
-      <path d="M60 320 Q160 230 260 320" fill="#ec4899"/>
-      <rect x="145" y="195" width="30" height="40" rx="12" fill="#fbcfe8"/>
-      <g id="headGroup">
-        <ellipse cx="160" cy="135" rx="76" ry="86" fill="#fce7f3"/>
-        <path d="M82 125 Q85 30 160 35 Q235 30 238 125 Q220 65 160 62 Q100 65 82 125Z" fill="#4c1d95"/>
-        <ellipse cx="130" cy="132" rx="13" ry="16" fill="#1e1b4b"/>
-        <circle cx="134" cy="127" r="4.5" fill="#fff"/>
-        <ellipse cx="190" cy="132" rx="13" ry="16" fill="#1e1b4b"/>
-        <circle cx="194" cy="127" r="4.5" fill="#fff"/>
-        <circle cx="108" cy="158" r="12" fill="#f472b6" opacity="0.45"/>
-        <circle cx="212" cy="158" r="12" fill="#f472b6" opacity="0.45"/>
-        <ellipse id="mouth" cx="160" cy="175" rx="18" ry="6" fill="#be123c"/>
-      </g>
-    </svg>
-  </div>
+  <video id="talkVideo" playsinline autoplay></video>
+  <img id="customImg" alt="character" />
 </div>
-
-<div id="subtitle">جاهزة تسمع كلامك...</div>
+<div id="subtitle">جاهزة...</div>
 <audio id="player"></audio>
 
-<script type="module">
-const W = 480, H = 480;
-let audioCtx, analyser, dataArray, currentTs = 0, currentCharTs = 0, speaking = false;
-let faceLandmarker = null;
-let visionReady = false;
-
+<script>
+let currentCharTs = 0, currentVideoTs = 0, currentAudioTs = 0;
+const video = document.getElementById('talkVideo');
+const img = document.getElementById('customImg');
 const player = document.getElementById('player');
-const mouthSvg = document.getElementById('mouth');
-const head = document.getElementById('headGroup');
-const wrap = document.getElementById('avatarWrap');
-const glow = document.getElementById('glow');
 const subtitle = document.getElementById('subtitle');
-const customCanvas = document.getElementById('customCanvas');
-const customVid = document.getElementById('customVid');
-const svgChar = document.getElementById('svgChar');
-const ctx = customCanvas.getContext('2d');
-
-const baseCanvas = document.createElement('canvas');
-baseCanvas.width = W;
-baseCanvas.height = H;
-const bctx = baseCanvas.getContext('2d');
-
-let charImage = null;
-let faceData = null;
-let fallbackMode = false;
-let skinColor = "#f0c8a8";
-let blinkTimer = 0;
-let nextBlinkAt = 2500;
-let blinkValue = 0;
-
-async function initVision() {
-  if (visionReady || faceLandmarker) return;
-  try {
-    const vision = await import("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs");
-    const fileset = await vision.FilesetResolver.forVisionTasks(
-      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
-    );
-    faceLandmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
-      baseOptions: {
-        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
-        delegate: "GPU"
-      },
-      runningMode: "IMAGE",
-      numFaces: 1
-    });
-    visionReady = true;
-    console.log("✅ FaceLandmarker ready");
-  } catch (e) {
-    console.warn("⚠️ FaceLandmarker فشل، هنستخدم fallback:", e);
-  }
-}
-
-function mapPoint(lmPt) {
-  if (!charImage) return { x: W / 2, y: H / 2 };
-  const iw = charImage.naturalWidth, ih = charImage.naturalHeight;
-  const scale = Math.max(W / iw, H / ih);
-  const dw = iw * scale, dh = ih * scale;
-  const ox = (W - dw) / 2, oy = (H - dh) / 2;
-  return { x: ox + lmPt.x * dw, y: oy + lmPt.y * dh };
-}
-
-function dist(a, b) {
-  return Math.hypot(a.x - b.x, a.y - b.y);
-}
-
-function prepareImage(url) {
-  const img = new Image();
-  img.crossOrigin = "anonymous";
-  img.onload = async () => {
-    charImage = img;
-    bctx.clearRect(0, 0, W, H);
-    const iw = img.naturalWidth, ih = img.naturalHeight;
-    const scale = Math.max(W / iw, H / ih);
-    const dw = iw * scale, dh = ih * scale;
-    const ox = (W - dw) / 2, oy = (H - dh) / 2;
-    bctx.drawImage(img, ox, oy, dw, dh);
-
-    try {
-      const sample = bctx.getImageData(W * 0.35, H * 0.55, 1, 1).data;
-      skinColor = `rgb(${sample[0]},${sample[1]},${sample[2]})`;
-    } catch(e) {}
-
-    await initVision();
-    faceData = null;
-    fallbackMode = false;
-
-    if (faceLandmarker) {
-      try {
-        const res = faceLandmarker.detect(img);
-        if (res && res.faceLandmarks && res.faceLandmarks.length > 0) {
-          const lm = res.faceLandmarks[0];
-          const upperLip = mapPoint(lm[13]);
-          const lowerLip = mapPoint(lm[14]);
-          const leftCorner = mapPoint(lm[61]);
-          const rightCorner = mapPoint(lm[291]);
-
-          const lEyeOuter = mapPoint(lm[33]);
-          const lEyeInner = mapPoint(lm[133]);
-          const lEyeTop = mapPoint(lm[159]);
-          const lEyeBot = mapPoint(lm[145]);
-
-          const rEyeInner = mapPoint(lm[362]);
-          const rEyeOuter = mapPoint(lm[263]);
-          const rEyeTop = mapPoint(lm[386]);
-          const rEyeBot = mapPoint(lm[374]);
-
-          const mouthW = dist(leftCorner, rightCorner);
-
-          faceData = {
-            mouthCx: (upperLip.x + lowerLip.x) / 2,
-            mouthTopY: upperLip.y,
-            mouthBotY: lowerLip.y,
-            mouthW: Math.max(30, mouthW),
-            lEye: {
-              x: (lEyeOuter.x + lEyeInner.x + lEyeTop.x + lEyeBot.x) / 4,
-              y: (lEyeOuter.y + lEyeInner.y + lEyeTop.y + lEyeBot.y) / 4,
-              w: dist(lEyeOuter, lEyeInner) * 1.15,
-              h: Math.max(8, dist(lEyeTop, lEyeBot))
-            },
-            rEye: {
-              x: (rEyeOuter.x + rEyeInner.x + rEyeTop.x + rEyeBot.x) / 4,
-              y: (rEyeOuter.y + rEyeInner.y + rEyeTop.y + rEyeBot.y) / 4,
-              w: dist(rEyeOuter, rEyeInner) * 1.15,
-              h: Math.max(8, dist(rEyeTop, rEyeBot))
-            }
-          };
-          console.log("🎯 تم اكتشاف الوجه بنجاح!", faceData);
-        }
-      } catch(e) {
-        console.warn("فشل اكتشاف الوجه:", e);
-      }
-    }
-
-    if (!faceData) {
-      fallbackMode = true;
-      faceData = {
-        mouthCx: W * 0.5,
-        mouthTopY: H * 0.64,
-        mouthBotY: H * 0.67,
-        mouthW: W * 0.24,
-        lEye: { x: W * 0.38, y: H * 0.42, w: W * 0.13, h: H * 0.055 },
-        rEye: { x: W * 0.62, y: H * 0.42, w: W * 0.13, h: H * 0.055 }
-      };
-      console.log("⚠️ Fallback mode شغال");
-    }
-
-    svgChar.style.display = 'none';
-    customVid.style.display = 'none';
-    customCanvas.style.display = 'block';
-    drawFace(0);
-  };
-  img.src = url;
-}
-
-function drawFace(level) {
-  if (!charImage) return;
-  ctx.clearRect(0, 0, W, H);
-  ctx.drawImage(baseCanvas, 0, 0);
-
-  const fd = faceData;
-  if (!fd) return;
-
-  const delta = level * fd.mouthW * 0.42;
-
-  if (delta > 0.4) {
-    const warpStartY = Math.max(0, Math.floor(fd.mouthBotY - 1));
-    const warpEndY = Math.min(H, Math.floor(fd.mouthBotY + fd.mouthW * 1.6));
-    const stripH = 2;
-    const totalH = Math.max(1, warpEndY - warpStartY);
-
-    for (let y = warpStartY; y < warpEndY; y += stripH) {
-      const t0 = (y - warpStartY) / totalH;
-      const t1 = Math.min(1, (y + stripH - warpStartY) / totalH);
-      const e0 = t0 * t0 * (3 - 2 * t0);
-      const e1 = t1 * t1 * (3 - 2 * t1);
-      const shift0 = delta * e0;
-      const shift1 = delta * e1;
-      const sh = Math.min(stripH, H - y);
-      ctx.drawImage(
-        baseCanvas,
-        0, y, W, sh,
-        0, y + shift0, W, sh + (shift1 - shift0)
-      );
-    }
-  }
-
-  const mouthGapH = Math.max(1.5, (fd.mouthBotY - fd.mouthTopY) + delta);
-  const mcx = fd.mouthCx;
-  const mcy = fd.mouthTopY + mouthGapH / 2;
-  const mw = fd.mouthW * 0.72;
-
-  if (delta > 0.6 || mouthGapH > 4) {
-    ctx.save();
-    ctx.beginPath();
-    ctx.ellipse(mcx, mcy, mw / 2, mouthGapH / 2, 0, 0, Math.PI * 2);
-    ctx.fillStyle = "#240508";
-    ctx.fill();
-
-    if (mouthGapH > 6) {
-      ctx.beginPath();
-      ctx.ellipse(mcx, fd.mouthTopY + mouthGapH * 0.78, mw * 0.26, Math.max(2, mouthGapH * 0.22), 0, 0, Math.PI * 2);
-      ctx.fillStyle = "#9f1239";
-      ctx.fill();
-    }
-
-    ctx.strokeStyle = "rgba(136, 19, 55, 0.75)";
-    ctx.lineWidth = Math.max(2, fd.mouthW * 0.025);
-    ctx.beginPath();
-    ctx.ellipse(mcx, mcy, mw / 2, mouthGapH / 2, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  if (blinkValue > 0.05) {
-    for (const eye of [fd.lEye, fd.rEye]) {
-      ctx.save();
-      const rx = eye.w * 0.52;
-      const ry = eye.h * 0.45 * blinkValue + 1.5;
-      ctx.beginPath();
-      ctx.ellipse(eye.x, eye.y, rx, ry, 0, 0, Math.PI * 2);
-      ctx.fillStyle = skinColor;
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.moveTo(eye.x - rx * 0.8, eye.y);
-      ctx.quadraticCurveTo(eye.x, eye.y + ry * 0.6, eye.x + rx * 0.8, eye.y);
-      ctx.strokeStyle = "#2a1515";
-      ctx.lineWidth = Math.max(2, eye.h * 0.14);
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-}
 
 function startShow() {
-  console.log("🚀 startShow pressed");
-  const gate = document.getElementById('gate');
-  if (gate) gate.style.display = 'none';
-
-  if (!audioCtx) {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const src = audioCtx.createMediaElementSource(player);
-    analyser = audioCtx.createAnalyser();
-    analyser.fftSize = 256;
-    src.connect(analyser);
-    analyser.connect(audioCtx.destination);
-    dataArray = new Uint8Array(analyser.frequencyBinCount);
-  }
-  audioCtx.resume();
-  initVision();
+  document.getElementById('gate').style.display = 'none';
   poll();
-  requestAnimationFrame(animate);
 }
 
-function applyCharacter(d) {
-  if (d.char_type === 'video' && d.char_ts) {
-    svgChar.style.display = 'none';
-    customCanvas.style.display = 'none';
-    customVid.style.display = 'block';
-    customVid.src = '/character?ts=' + d.char_ts;
-  } else if (d.char_type === 'image' && d.char_ts) {
-    prepareImage('/character?ts=' + d.char_ts);
-  } else {
-    customCanvas.style.display = 'none';
-    customVid.style.display = 'none';
-    svgChar.style.display = 'block';
-    charImage = null;
-    faceData = null;
-  }
-}
-
-let lastFrame = performance.now();
-function animate(now) {
-  const dt = now - lastFrame;
-  lastFrame = now;
-
-  let level = 0;
-  if (speaking && analyser) {
-    analyser.getByteTimeDomainData(dataArray);
-    let sum = 0;
-    for (let i = 0; i < dataArray.length; i++) {
-      const v = (dataArray[i] - 128) / 128;
-      sum += v * v;
-    }
-    const rms = Math.sqrt(sum / dataArray.length);
-    level = Math.min(1, rms * 5.2);
-  }
-
-  blinkTimer += dt;
-  if (blinkTimer > nextBlinkAt) {
-    blinkValue = 1;
-    if (blinkTimer > nextBlinkAt + 130) {
-      blinkValue = 0;
-      blinkTimer = 0;
-      nextBlinkAt = 2200 + Math.random() * 3000;
-    }
-  } else {
-    blinkValue *= 0.8;
-  }
-
-  if (svgChar.style.display !== 'none') {
-    if (speaking && analyser) {
-      mouthSvg.setAttribute('ry', 5 + level * 28);
-      mouthSvg.setAttribute('rx', 16 + level * 10);
-      head.style.transform = `translateY(${-level * 8}px) rotate(${(level-0.3)*6}deg)`;
-    } else {
-      mouthSvg.setAttribute('ry', 6);
-      mouthSvg.setAttribute('rx', 18);
-      head.style.transform = 'translateY(0) rotate(0deg)';
-    }
-  }
-
-  if (customCanvas.style.display !== 'none' && charImage) {
-    drawFace(level);
-  }
-
-  if (speaking) {
-    wrap.style.transform = `scale(${1 + level * 0.07}) translateY(${-level * 6}px) rotate(${(level-0.3)*3}deg)`;
-    glow.style.transform = `scale(${0.85 + level * 0.5})`;
-  } else {
-    wrap.style.transform = 'scale(1) translateY(0) rotate(0deg)';
-    glow.style.transform = 'scale(0.8)';
-  }
-
-  requestAnimationFrame(animate);
+function showCharacter(ts) {
+  img.src = '/character?ts=' + ts;
+  img.style.display = 'block';
+  video.style.display = 'none';
 }
 
 async function poll() {
   try {
     const res = await fetch('/status?t=' + Date.now());
     const d = await res.json();
-    if (d.char_ts !== currentCharTs) {
+
+    if (d.char_ts && d.char_ts !== currentCharTs) {
       currentCharTs = d.char_ts;
-      applyCharacter(d);
+      showCharacter(d.char_ts);
     }
-    if (d.ts > currentTs && d.ts > 0) {
-      currentTs = d.ts;
+
+    if (d.video_ts && d.video_ts !== currentVideoTs) {
+      currentVideoTs = d.video_ts;
+      img.style.display = 'none';
+      video.style.display = 'block';
+      video.src = '/video?ts=' + d.video_ts;
+      video.play().catch(()=>{});
       subtitle.textContent = d.text;
-      player.src = '/audio?ts=' + d.ts;
-      player.onplay = () => { speaking = true; };
-      player.onended = () => { speaking = false; };
+    } else if (d.audio_ts && d.audio_ts !== currentAudioTs && !d.video_ts) {
+      currentAudioTs = d.audio_ts;
+      subtitle.textContent = d.text;
+      player.src = '/audio?ts=' + d.audio_ts;
       player.play().catch(()=>{});
     }
   } catch(e) {}
-  setTimeout(poll, 450);
+  setTimeout(poll, 800);
 }
 
-// ربط الدوال بالـ window عشان onclick يلاقيها
-window.startShow = startShow;
 document.getElementById('startBtn').addEventListener('click', startShow);
+window.startShow = startShow;
 </script>
 </body>
 </html>"""
@@ -535,7 +284,7 @@ HTML_REMOTE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ريموت الشخصية</title>
+<title>ريموت boss man</title>
 <style>
   body { margin: 0; padding: 24px; background: #0f0b17; color: #fff; font-family: system-ui, sans-serif; text-align: center; }
   h1 { font-size: 24px; color: #f472b6; }
@@ -544,39 +293,26 @@ HTML_REMOTE = """<!DOCTYPE html>
   button { width: 92%; padding: 16px; margin-top: 12px; font-size: 20px; font-weight: bold; border: none; border-radius: 14px; background: #e11d48; color: #fff; cursor: pointer; }
   .box { margin-top: 20px; padding: 14px; border: 1px dashed #ec4899; border-radius: 14px; }
   input[type=file] { margin-top: 10px; color: #fff; }
-  .quick { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 14px; }
-  .quick button { width: auto; padding: 10px 16px; font-size: 16px; background: #312e81; margin: 0; }
 </style>
 </head>
 <body>
   <h1>🎮 ريموت boss man</h1>
-  <textarea id="txt" placeholder="اكتب أي شي بدك الشخصية تحكيه..."></textarea>
+  <div class="box">
+    <div>📸 ارفع صورة الشخصية الحقيقية</div>
+    <input type="file" id="file" accept="image/*" onchange="uploadChar()" />
+  </div>
+
+  <textarea id="txt" placeholder="اكتب الكلام..."></textarea>
   <select id="voice">
-    <option value="ar-EG-SalmaNeural">مصري بنت (Salma) — طبيعي</option>
     <option value="ar-LB-LaylaNeural">لبناني بنت (Layla)</option>
+    <option value="ar-EG-SalmaNeural">مصري بنت (Salma)</option>
     <option value="ar-SY-AmanyNeural">سوري بنت (Amany)</option>
     <option value="ar-SA-ZariyahNeural">سعودي بنت (Zariyah)</option>
     <option value="ar-IQ-RanaNeural">عراقي بنت (Rana)</option>
-    <option value="ar-LB-RamiNeural">لبناني شب (Rami)</option>
   </select>
   <button onclick="speak()">🔊 خليها تحكي</button>
 
-  <div class="quick">
-    <button onclick="quick('مرحبا كيفك')">مرحبا</button>
-    <button onclick="quick('اعمل لايك وشير وفولو يا شباب')">لايك وشير</button>
-    <button onclick="quick('أنا جاهز للبث')">جاهز للبث</button>
-    <button onclick="quick('اكتبوا كومنتات حلوة')">كومنتات</button>
-  </div>
-
-  <div class="box">
-    <div>📸 غيّر الشخصية من جهازك (صورة أو فيديو mp4)</div>
-    <input type="file" id="file" accept="image/*,video/mp4,video/webm" onchange="uploadChar()" />
-    <button style="background:#059669;" onclick="resetSvg()">↩️ رجّع الشخصية الافتراضية</button>
-  </div>
-
 <script>
-function quick(t) { document.getElementById('txt').value = t; speak(); }
-
 async function speak() {
   const text = document.getElementById('txt').value.trim();
   if (!text) return;
@@ -587,17 +323,12 @@ async function speak() {
     body: JSON.stringify({ text, voice })
   });
 }
-
 async function uploadChar() {
   const f = document.getElementById('file').files[0];
   if (!f) return;
   const fd = new FormData();
   fd.append('file', f);
   await fetch('/api/upload', { method: 'POST', body: fd });
-}
-
-async function resetSvg() {
-  await fetch('/api/reset-char', { method: 'POST' });
 }
 </script>
 </body>
@@ -617,10 +348,15 @@ async def handle_audio(request):
         return web.Response(status=404, text="No audio")
     return web.FileResponse(AUDIO_FILE)
 
+async def handle_video(request):
+    if not VIDEO_FILE.exists():
+        return web.Response(status=404, text="No video")
+    return web.FileResponse(VIDEO_FILE, headers={"Content-Type": "video/mp4"})
+
 async def handle_character(request):
     if not CHAR_FILE.exists():
         return web.Response(status=404, text="No character")
-    ctype = "video/mp4" if state["char_type"] == "video" else "image/jpeg"
+    ctype = "image/jpeg"
     return web.FileResponse(CHAR_FILE, headers={"Content-Type": ctype})
 
 async def handle_speak(request):
@@ -628,43 +364,24 @@ async def handle_speak(request):
     text = (data.get("text") or "").strip()
     voice = data.get("voice") or DEFAULT_VOICE
     if not text:
-        return web.json_response({"ok": False, "error": "empty text"}, status=400)
+        return web.json_response({"ok": False, "error": "empty"}, status=400)
 
-    tmp = Path(f"tmp_{int(time.time()*1000)}.mp3")
-    await synthesize_tts(text, voice, tmp)
-    tmp.replace(AUDIO_FILE)
-
-    state["ts"] = int(time.time() * 1000)
-    state["text"] = text
-    state["voice"] = voice
-    return web.json_response({"ok": True, "ts": state["ts"]})
+    asyncio.create_task(process_speak(text, voice))
+    return web.json_response({"ok": True})
 
 async def handle_upload(request):
     reader = await request.multipart()
     field = await reader.next()
     if field is None or field.name != "file":
         return web.json_response({"ok": False, "error": "no file"}, status=400)
-
     filename = (field.filename or "").lower()
     data = await field.read(decode=False)
-
-    if filename.endswith((".mp4", ".webm")):
-        state["char_type"] = "video"
-    elif filename.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
-        state["char_type"] = "image"
-    else:
-        return web.json_response({"ok": False, "error": "unsupported type"}, status=400)
-
+    if not filename.endswith((".png", ".jpg", ".jpeg", ".webp")):
+        return web.json_response({"ok": False, "error": "image only"}, status=400)
     CHAR_FILE.write_bytes(data)
+    state["char_type"] = "image"
     state["char_ts"] = int(time.time() * 1000)
-    return web.json_response({"ok": True, "type": state["char_type"], "ts": state["char_ts"]})
-
-async def handle_reset_char(request):
-    state["char_type"] = "svg"
-    state["char_ts"] = int(time.time() * 1000)
-    if CHAR_FILE.exists():
-        CHAR_FILE.unlink()
-    return web.json_response({"ok": True})
+    return web.json_response({"ok": True, "char_ts": state["char_ts"]})
 
 async def main():
     app = web.Application(client_max_size=50 * 1024 * 1024)
@@ -672,15 +389,15 @@ async def main():
     app.router.add_get("/remote", handle_remote)
     app.router.add_get("/status", handle_status)
     app.router.add_get("/audio", handle_audio)
+    app.router.add_get("/video", handle_video)
     app.router.add_get("/character", handle_character)
     app.router.add_post("/api/speak", handle_speak)
     app.router.add_post("/api/upload", handle_upload)
-    app.router.add_post("/api/reset-char", handle_reset_char)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"🔥 Character server live on port {PORT}", flush=True)
+    print(f"🔥 Real talking character live on {PORT}", flush=True)
     await asyncio.Event().wait()
 
 if __name__ == "__main__":
